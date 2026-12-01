@@ -29,7 +29,7 @@ load against a database shared with real data.
 
 For a repeatable release, use the deployment package instead of
 editing scripts by hand: `./deploy/run_deploy.sh <env>` sources
-the config for that environment and runs pre-flight, all ten
+the config for that environment and runs pre-flight, all twelve
 scripts, and post-deployment verification in order. See
 [Deployment](#deployment) below and `deploy/README.md`.
 
@@ -73,6 +73,8 @@ result of each step before moving on.
 | 8 | `sql/08_metadata_controlled_actions.sql` | Creates `SP_LOG_IMPACT_ANALYSIS` and `SP_SET_DEPENDENT_TASKS_STATE` |
 | 9 | `sql/09_parallel_procedures.sql` | Creates `DW.LOAD_LOG` and the 8 parallel/merge/DQ procedures |
 | 10 | `sql/10_parallel_tasks.sql` | Creates the parallel Task DAG (root, 3 dim branches, fact, 2 KPI branches, merge, DQ), all suspended |
+| 11 | `sql/11_incremental_refresh.sql` | Creates the 4 staging streams, `DW.LOAD_WATERMARK`, the 3 incremental procedures, and `TASK_INCREMENTAL_LOAD` (suspended) |
+| 12 | `sql/12_flattening.sql` | Creates `STG_SALES_JSON` with sample nested payloads, `SP_FLATTEN_JSON_TO_STAGING`, and `DW.VW_FLAT_SALES_DETAIL` |
 
 Loading from the CSV files instead of the SQL inserts: create a
 Snowflake stage and `COPY INTO STG_SALES` / `STG_CUSTOMER` /
@@ -154,7 +156,7 @@ confirm a same-day change against `INFORMATION_SCHEMA` and
 
 Use `deploy/run_deploy.sh <env>` for a release
 (`dev`, `test`, `uat`, or `prod`). It sources the environment
-config, runs pre-flight, all ten SQL scripts, and post-deployment
+config, runs pre-flight, all twelve SQL scripts, and post-deployment
 verification, and stops on the first failure. After a deploy, read
 `DW.DEPLOY_LOG` — promote to the next environment only if every
 check shows PASS. Tasks are created suspended in every
@@ -189,6 +191,26 @@ branch that differs before re-running. If a Task in the DAG
 fails, check `INFORMATION_SCHEMA.TASK_HISTORY()` first (see
 Failure and recovery), then `DW.LOAD_LOG` for the procedure
 that failed.
+
+## Incremental refresh and flattening
+
+After a clean full load, use the incremental run instead of
+reloading everything: `CALL DW.SP_INCREMENTAL_LOAD_ALL();`
+(`sql/11`). It applies only the stream changes, runs the DQ
+checks, and advances `DW.LOAD_WATERMARK` only on a clean run.
+Run a full refresh instead on the first load, after a stream
+is dropped, if staging was truncated, on a schema change, if
+the watermark is missing, or if reconciliation fails. Never
+TRUNCATE a staging table that a stream watches.
+
+To load nested JSON orders, run `CALL
+DW.SP_FLATTEN_JSON_TO_STAGING();` (`sql/12`), then the normal
+load path for the new rows (`SP_LOAD_FACT_SALES` or the
+incremental load) and the DQ checks. On the sample payloads
+this adds 3 sale lines worth $499.94, taking the fact total to
+$8,552.44. Full explanation, the decision table, and the
+flattening rules are in
+`docs/INCREMENTAL_AND_FLATTENING.md`.
 
 ## Logging expectations
 
