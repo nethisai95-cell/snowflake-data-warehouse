@@ -174,6 +174,55 @@ check("10: Tasks call the procedures from sql/09",
 for name, text in (("sql/09", sql09), ("sql/10", sql10)):
     balanced(text, name)
 
+# --- 4. Incremental refresh and flattening (sql/11, sql/12) -----------
+sql11 = read("sql/11_incremental_refresh.sql")
+sql12 = read("sql/12_flattening.sql")
+check("11: streams on all four staging tables",
+      all(f"STREAM STG.{s}" in sql11 for s in (
+          "STG_CUSTOMER_STREAM", "STG_PRODUCT_STREAM",
+          "STG_STORE_STREAM", "STG_SALES_STREAM")))
+check("11: sales stream is standard, not APPEND_ONLY",
+      "CREATE OR REPLACE STREAM STG.STG_SALES_STREAM\n    ON TABLE STG.STG_SALES;" in sql11
+      and not re.search(r"CREATE OR REPLACE STREAM[^;]*APPEND_ONLY", sql11))
+check("11: watermark table present",
+      "LOAD_WATERMARK" in sql11)
+check("11: incremental procedures present",
+      all(f"PROCEDURE DW.{p}(" in sql11 for p in (
+          "SP_INCREMENTAL_LOAD_DIMS", "SP_INCREMENTAL_LOAD_FACT",
+          "SP_INCREMENTAL_LOAD_ALL")))
+check("11: fact load uses METADATA$ACTION for insert/update/delete",
+      "METADATA$ACTION = 'DELETE'" in sql11
+      and "METADATA$ACTION = 'UPDATE'" in sql11
+      and "METADATA$ACTION IN ('INSERT', 'UPDATE')" in sql11)
+check("11: watermark advances only on a clean run",
+      "Watermark NOT advanced" in sql11
+      and "Watermark not advanced" in sql11)
+check("11: incremental Task scheduled and suspended on creation",
+      "TASK_INCREMENTAL_LOAD" in sql11
+      and "SCHEDULE = 'USING CRON" in sql11)
+check("11: TRUNCATE warning documented",
+      "Do NOT TRUNCATE" in sql11)
+check("12: FLATTEN on nested line items",
+      "LATERAL FLATTEN(input => j.payload:line_items)" in sql12)
+check("12: promotions flattened separately from line items",
+      "LATERAL FLATTEN(input => j.payload:promotions)" in sql12)
+check("12: flatten procedure loads STG_SALES",
+      "PROCEDURE DW.SP_FLATTEN_JSON_TO_STAGING(" in sql12)
+check("12: flat reporting view joins fact to all four dimensions",
+      "VW_FLAT_SALES_DETAIL" in sql12
+      and "JOIN DW.DIM_DATE" in sql12
+      and "JOIN DW.DIM_CUSTOMER" in sql12
+      and "JOIN DW.DIM_PRODUCT" in sql12
+      and "JOIN DW.DIM_STORE" in sql12)
+check("12: flattened sample reconciles to $8,552.44 total",
+      "$8,552.44" in sql12 and "$499.94" in sql12)
+check("12: incremental/flattening doc exists",
+      (ROOT / "docs/INCREMENTAL_AND_FLATTENING.md").exists()
+      and "When to run a full refresh instead" in
+      (ROOT / "docs/INCREMENTAL_AND_FLATTENING.md").read_text())
+for name, text in (("sql/11", sql11), ("sql/12", sql12)):
+    balanced(text, name)
+
 # --- Summary ------------------------------------------------------------
 failed = [c for c in CHECKS if not c[1]]
 print()
