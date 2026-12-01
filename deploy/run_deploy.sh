@@ -60,7 +60,8 @@ run_sql "$REPO_ROOT/deploy/01_preflight.sql"
 for step in 01_create_staging 02_create_dimensions_facts 03_load_sample_data \
             05_data_quality_checks 06_kpi_queries 04_tasks \
             07_metadata_impact_analysis 08_metadata_controlled_actions \
-            09_parallel_procedures 10_parallel_tasks; do
+            09_parallel_procedures 10_parallel_tasks \
+            11_incremental_refresh 12_flattening; do
     run_sql "$REPO_ROOT/sql/$step.sql"
 done
 run_sql "$REPO_ROOT/deploy/02_post_deploy_verify.sql"
