@@ -1,0 +1,214 @@
+# Runbook — Snowflake Retail Data Warehouse
+
+How to set up, run, check, and recover this warehouse. The Snowflake SQL
+in `sql/` is run manually against a real Snowflake account; nothing in
+this repository connects to Snowflake on its own, and CI only validates
+the files and the sample CSVs.
+
+## Prerequisites
+
+- A Snowflake account with a user that can create databases, schemas,
+  tables, and tasks (for example `SYSADMIN`, or a role with those grants).
+- Snowflake SQL access: Snowsight (the web UI) or SnowSQL.
+- Python 3.10+ on your machine, only to run the sample-data test
+  (`tests/validate_sample_data.py`, standard library only).
+- No other software is required. There are no Python dependencies and
+  no third-party packages.
+
+## Environment setup
+
+Three separate databases, one per environment. Never run the sample
+load against a database shared with real data.
+
+| Environment | Database | Purpose |
+|---|---|---|
+| DEV | `RETAIL_DW_DEV` | First run, experimentation, Task testing |
+| TEST | `RETAIL_DW_TEST` | A clean re-run of the full sequence before any promotion |
+| UAT | `RETAIL_DW_UAT` | Acceptance copy, promoted only after TEST is clean |
+| PROD | `RETAIL_DW_PROD` | The promoted copy, once DEV, TEST, and UAT are clean |
+
+For a repeatable release, use the deployment package instead of
+editing scripts by hand: `./deploy/run_deploy.sh <env>` sources
+the config for that environment and runs pre-flight, all ten
+scripts, and post-deployment verification in order. See
+[Deployment](#deployment) below and `deploy/README.md`.
+
+Setup steps, per environment (manual run):
+
+1. Create the database:
+   ```sql
+   CREATE DATABASE IF NOT EXISTS RETAIL_DW_DEV;  -- TEST / UAT / PROD likewise
+   ```
+2. Edit the `USE DATABASE RETAIL_DW_DEV;` line at the top of each
+   `sql/*.sql` file to the database for that environment. The scripts
+   default to `RETAIL_DW_DEV`.
+3. Edit `WAREHOUSE_NAME` in `sql/04_tasks.sql` to the warehouse you
+   want the Tasks to use. The file will not run as written until you do
+   — the placeholder is intentional, so a Task cannot start on a
+   warehouse you did not choose.
+4. Confirm roles: the role running the scripts must own (or be granted)
+   `CREATE SCHEMA`, `CREATE TABLE`, and `CREATE TASK` in that database.
+   Tasks additionally need `EXECUTE TASK` on the task's database and
+   `USAGE` on the warehouse.
+5. Sanity-check the sample data before touching Snowflake:
+   ```bash
+   python3 tests/validate_sample_data.py
+   ```
+   It must exit 0 (11 checks, all PASS).
+
+## Execution order
+
+Run the scripts in this order, in the target database, and check the
+result of each step before moving on.
+
+| Step | Script | What it does |
+|---|---|---|
+| 1 | `sql/01_create_staging.sql` | Creates schema `STG` and the four staging tables |
+| 2 | `sql/02_create_dimensions_facts.sql` | Creates schema `DW`, `DIM_DATE` (2026-01-01 to 2026-12-31), `DIM_CUSTOMER`, `DIM_PRODUCT`, `DIM_STORE`, `FACT_SALES` |
+| 3 | `sql/03_load_sample_data.sql` | Loads the 8 / 8 / 4 sample rows into staging, then into dimensions and facts (20 fact rows). Idempotent for the sample: it deletes the sample sale IDs before inserting, so a re-run does not duplicate rows |
+| 4 | `sql/05_data_quality_checks.sql` | Data quality gates — see below |
+| 5 | `sql/06_kpi_queries.sql` | KPI queries (revenue, units, average order value, by category / store / month) |
+| 6 | `sql/04_tasks.sql` | Creates `TASK_LOAD_SALES` and `TASK_DQ_SALES`, suspended. Only after steps 1–5 are clean, and only in DEV unless you have tested the same sequence in TEST |
+| 7 | `sql/07_metadata_impact_analysis.sql` | Creates `DW.VW_OBJECT_DEPENDENCIES` and `DW.OBJECT_IMPACT_LOG`; inventory and dependency queries |
+| 8 | `sql/08_metadata_controlled_actions.sql` | Creates `SP_LOG_IMPACT_ANALYSIS` and `SP_SET_DEPENDENT_TASKS_STATE` |
+| 9 | `sql/09_parallel_procedures.sql` | Creates `DW.LOAD_LOG` and the 8 parallel/merge/DQ procedures |
+| 10 | `sql/10_parallel_tasks.sql` | Creates the parallel Task DAG (root, 3 dim branches, fact, 2 KPI branches, merge, DQ), all suspended |
+
+Loading from the CSV files instead of the SQL inserts: create a
+Snowflake stage and `COPY INTO STG_SALES` / `STG_CUSTOMER` /
+`STG_PRODUCT` / `STG_STORE` using the CSV header column order. The SQL
+inserts are the reproducible default and need no stage. Use either the
+CSV files or the SQL inserts, not both, without first truncating the
+staging tables.
+
+## Data quality gates
+
+`sql/05_data_quality_checks.sql` runs nine checks. Each returns
+`check_name` and `failing_rows`. **A count above zero is a failure.**
+
+- `null_keys_in_fact` — null keys in `FACT_SALES`
+- `duplicate_fact_keys` — duplicate `(sale_id, product_key)` pairs
+- `non_positive_quantity_or_price` — quantity or unit price ≤ 0
+- `discount_out_of_range` — discount outside 0–100%
+- `fact_without_date` — fact rows with no `DIM_DATE` row
+- `staging_unknown_customer` / `staging_unknown_product` /
+  `staging_unknown_store` — staging sales referencing a code with no
+  dimension row
+- `revenue_mismatch` — stored revenue does not match
+  `quantity × unit_price × (1 − discount_pct)`
+
+**Gate rule: stop on any DQ failure.** Do not run the KPI queries, do
+not promote the load to TEST or PROD, and do not resume any Task until
+every check returns 0. On the sample data as supplied, all checks
+return 0.
+
+Expected results after a clean load:
+
+- Fact rows: 20
+- Total revenue (`quantity × unit_price × (1 − discount)`): **$8,052.50**
+- All data quality checks: 0 failing rows
+
+## Failure and recovery
+
+| Symptom | Action |
+|---|---|
+| A DQ check returns a count > 0 | Stop. Do not run KPIs or promote. Inspect the failing rows with the check's `WHERE` clause, fix the source (staging row or load logic), then re-run the load. The load is idempotent for the sample, so re-running `sql/03_load_sample_data.sql` is safe — it deletes the sample sale IDs first. Re-run the DQ checks after. |
+| A load fails part-way through | Check which statement failed, fix the cause, and re-run `sql/03_load_sample_data.sql` from the top. The delete-then-insert pattern means a partial load does not leave duplicate fact rows for the sample. |
+| Wrong database or schema | Confirm the `USE DATABASE` line at the top of the script matches the environment you intended. If a load landed in the wrong database, drop the affected objects there and re-run in the right one. Do not copy rows between environments by hand. |
+| A Task failed | Query the history before touching anything: `SELECT * FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY()) ORDER BY SCHEDULED_TIME DESC LIMIT 20;` — this shows scheduled time, state, and error. Fix the underlying cause (usually a warehouse name, a permission, or a failed load step), then resume the Task. |
+| A Task keeps failing | It suspends itself after 3 failures (`SUSPEND_TASK_AFTER_NUM_FAILURES = 3`). Fix the cause, then resume it manually. Do not lower the failure limit or remove the suspension to force it through. |
+
+**Tasks are resumed only in DEV.** The Tasks in `sql/04_tasks.sql` are
+created suspended and are illustrative orchestration. In TEST and PROD
+they stay suspended unless the full sequence has been run and checked
+manually in that environment first.
+
+## Metadata-driven impact analysis
+
+Before changing any object, run the analysis in
+`sql/07_metadata_impact_analysis.sql` — see
+`docs/METADATA_REFERENCE.md` for what each query returns and when
+to use it.
+
+1. Run the inventory queries (§2) and save the output with the
+   change request.
+2. Run the downstream query (§3a) for the object you plan to
+   change; run the full downstream tree (§3d) if the change is
+   risky. Every object listed is in scope for testing.
+3. Run the upstream query (§3b) to confirm the object's inputs
+   are the ones you expect.
+4. Run the dependent-Tasks query (§3c), then suspend those Tasks
+   with `CALL DW.SP_SET_DEPENDENT_TASKS_STATE('<object>',
+   'SUSPEND');` (`sql/08`). Make the change, re-run the DQ
+   checks, and only then resume with `'RESUME'`.
+5. Log the analysis first:
+   `CALL DW.SP_LOG_IMPACT_ANALYSIS('<type>', '<object>');`
+   Every analysis and every Task change is recorded in
+   `DW.OBJECT_IMPACT_LOG`.
+
+Remember the lag: `OBJECT_DEPENDENCIES` is the planning view;
+confirm a same-day change against `INFORMATION_SCHEMA` and
+`GET_DDL` as well.
+
+## Deployment
+
+Use `deploy/run_deploy.sh <env>` for a release
+(`dev`, `test`, `uat`, or `prod`). It sources the environment
+config, runs pre-flight, all ten SQL scripts, and post-deployment
+verification, and stops on the first failure. After a deploy, read
+`DW.DEPLOY_LOG` — promote to the next environment only if every
+check shows PASS. Tasks are created suspended in every
+environment; resuming is a separate step after verification
+passes, in the order in `sql/10_parallel_tasks.sql`. Full details
+in `deploy/README.md`.
+
+## Parallel execution
+
+The parallel load (`sql/09`, scheduled by `sql/10`) runs the
+three dimension procedures in parallel, then the fact load, then
+the two KPI procedures in parallel, then the merge, then the DQ
+checks. Run it manually in DEV first, in this order:
+
+```sql
+CALL DW.SP_LOAD_DIM_CUSTOMER();
+CALL DW.SP_LOAD_DIM_PRODUCT();
+CALL DW.SP_LOAD_DIM_STORE();
+-- (the three calls above are independent and may run at the same time)
+CALL DW.SP_LOAD_FACT_SALES();
+CALL DW.SP_BUILD_KPI_MONTHLY();
+CALL DW.SP_BUILD_KPI_CATEGORY();
+-- (the two KPI calls above are independent and may run together)
+CALL DW.SP_MERGE_FINAL_DATA();
+CALL DW.SP_RUN_DQ_CHECKS();
+```
+
+Check the run in `DW.LOAD_LOG`. If `SP_MERGE_FINAL_DATA`
+returns FAIL, the three revenue totals disagreed and
+`DW.FINAL_SALES_REPORT` was not replaced — investigate the
+branch that differs before re-running. If a Task in the DAG
+fails, check `INFORMATION_SCHEMA.TASK_HISTORY()` first (see
+Failure and recovery), then `DW.LOAD_LOG` for the procedure
+that failed.
+
+## Logging expectations
+
+For every load, record:
+
+- Environment and database name, date/time, and who ran it.
+- Row counts per table after the load: staging (8 / 8 / 4 / 20),
+  dimensions, and `FACT_SALES` (20 rows).
+- The result of every data quality check (all must be 0).
+- The total revenue from KPI query 1 ($8,052.50 on the sample data) as
+  a reconciliation figure.
+- Any failure, what was fixed, and the re-run result.
+
+Logging is now written by the procedures themselves:
+`DW.LOAD_LOG` (load and merge runs), `DW.OBJECT_IMPACT_LOG`
+(impact analyses and Task changes), and `DW.DEPLOY_LOG`
+(deployment verification). Keep the ticket or run record
+alongside these tables.
+
+## Future work
+
+- Alerting on DQ failure instead of relying on a manual stop.
+- Type 2 slowly changing dimensions and a returns fact table.
