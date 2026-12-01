@@ -118,11 +118,13 @@ USE DATABASE RETAIL_DW_DEV;
 --   sql/09_parallel_procedures.sql
 --   sql/10_parallel_tasks.sql  -- parallel DAG; leave suspended
 --                               -- unless you are in a development warehouse
+--   sql/11_incremental_refresh.sql  -- streams + watermark; Task suspended
+--   sql/12_flattening.sql           -- FLATTEN JSON in, flat view out
 ```
 
 For a repeatable release instead of a manual run, use the
 deployment package (`deploy/`): `./deploy/run_deploy.sh dev`
-runs the config, pre-flight checks, all ten scripts, and
+runs the config, pre-flight checks, all twelve scripts, and
 post-deployment verification in order. See
 [Deployment](#environment-aware-deployment) below.
 
@@ -219,6 +221,38 @@ mismatch it logs FAIL and does not replace the final table.
 All Tasks are created suspended; resume only in DEV after a
 manual run has been checked.
 
+## Incremental refresh
+
+`sql/11_incremental_refresh.sql` refreshes only what changed,
+using Snowflake Streams on the four staging tables plus a
+watermark table, `DW.LOAD_WATERMARK`. `SP_INCREMENTAL_LOAD_ALL`
+MERGEs dimension changes, re-derives changed fact rows from the
+sales stream (inserts, updates, and deletes), runs the DQ
+checks, and advances the watermark only on a clean run — so a
+failed run reprocesses the same changes next time instead of
+skipping them. `TASK_INCREMENTAL_LOAD` schedules it daily,
+created suspended. Full refresh (`sql/03` or `sql/09`) is still
+the right call on the first load, after a stream is dropped, if
+staging was truncated, on a schema change, or if reconciliation
+fails. Full rules, including the "do not TRUNCATE a streamed
+table" rule, are in
+[`docs/INCREMENTAL_AND_FLATTENING.md`](docs/INCREMENTAL_AND_FLATTENING.md).
+
+## Flattening data
+
+`sql/12_flattening.sql` flattens in both directions. In:
+`LATERAL FLATTEN` explodes nested JSON order payloads
+(`STG_SALES_JSON`) into one row per line item and
+`SP_FLATTEN_JSON_TO_STAGING` loads them into the same
+`STG_SALES` the CSV feed uses, so nested and flat sources share
+the load, the DQ checks, and the fact table. Out:
+`DW.VW_FLAT_SALES_DETAIL` joins the fact table to all four
+dimensions into one wide table for Power BI / Tableau and
+ad-hoc analysis, with the same grain and the same revenue
+definition. On the sample payloads, flattening adds 3 sale
+lines worth $499.94, taking the fact total from $8,052.50 to
+$8,552.44.
+
 ## Results from sample data
 
 The KPI queries on the 20 sample sales lines (January–February 2026)
@@ -279,7 +313,8 @@ IDs before inserting — so a fixed load can simply be re-run.
 │       └── prod.sql          # RETAIL_DW_PROD
 ├── docs/
 │   ├── RUNBOOK.md            # setup, environments, execution, recovery
-│   └── METADATA_REFERENCE.md # INFORMATION_SCHEMA / OBJECT_DEPENDENCIES
+│   ├── METADATA_REFERENCE.md # INFORMATION_SCHEMA / OBJECT_DEPENDENCIES
+│   └── INCREMENTAL_AND_FLATTENING.md  # streams, watermark, FLATTEN
 ├── sql/
 │   ├── 01_create_staging.sql
 │   ├── 02_create_dimensions_facts.sql
@@ -290,7 +325,9 @@ IDs before inserting — so a fixed load can simply be re-run.
 │   ├── 07_metadata_impact_analysis.sql
 │   ├── 08_metadata_controlled_actions.sql
 │   ├── 09_parallel_procedures.sql
-│   └── 10_parallel_tasks.sql
+│   ├── 10_parallel_tasks.sql
+│   ├── 11_incremental_refresh.sql
+│   └── 12_flattening.sql
 └── tests/
     ├── validate_sample_data.py   # stdlib-only; python3 tests/validate_sample_data.py
     └── validate_new_modules.py   # metadata, deploy, and parallel checks
