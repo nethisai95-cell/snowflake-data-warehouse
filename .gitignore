@@ -1,0 +1,35 @@
+# Dependencies and local outputs
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.log
+
+# Data / credentials — never commit real data or secrets
+*.env
+*.pem
+*.key
+credentials*.json
+*secret*
+*.csv.gz
+*.parquet
+output/
+results/*.csv
+results/*.xlsx
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Power BI / Tableau local files (keep the SQL and definitions, not the binary)
+*.pbix
+*.twbx
+*.tde
+*.hyper
+
+# Local outputs
+outputs/
