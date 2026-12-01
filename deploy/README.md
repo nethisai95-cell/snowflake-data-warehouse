@@ -66,8 +66,8 @@ in the order listed in `run_deploy.sh`, then
 
 `02_post_deploy_verify.sql` checks, in the deployed database:
 
-1. **Object validation** — 4 staging tables, 10 procedures,
-   11 Tasks, and the expected views are present.
+1. **Object validation** — 5 staging tables, 14 procedures,
+   12 Tasks, and the expected views are present.
 2. **Data validation** — `FACT_SALES` has 20 rows and total
    revenue $8,052.50 on the sample data.
 3. **Data quality** — all 9 DQ checks return 0 failing rows.
