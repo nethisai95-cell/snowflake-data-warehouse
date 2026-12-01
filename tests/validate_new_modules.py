@@ -1,0 +1,183 @@
+"""Static checks for the metadata, deployment, and parallel modules.
+
+No Snowflake account is needed: this checks the SQL and config files
+themselves — structure, names, and the Task DAG — so a broken
+procedure name or a wrong dependency is caught before anyone runs
+the SQL against a warehouse.
+
+Run: python3 tests/validate_new_modules.py
+Exit code is 0 only if every check passes.
+"""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CHECKS = []
+
+
+def check(name, ok, detail=""):
+    CHECKS.append((name, ok, detail))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}"
+          + (f" — {detail}" if detail else ""))
+
+
+def read(rel):
+    return (ROOT / rel).read_text()
+
+
+def balanced(text, name):
+    check(f"{name}: balanced parentheses",
+          text.count("(") == text.count(")"),
+          f"{text.count('(')} open, {text.count(')')} close")
+    check(f"{name}: ends with a semicolon", text.rstrip().endswith(";"))
+
+
+# --- 1. Metadata-driven impact analysis (sql/07, sql/08) ---------------
+sql07 = read("sql/07_metadata_impact_analysis.sql")
+sql08 = read("sql/08_metadata_controlled_actions.sql")
+check("07: inspects INFORMATION_SCHEMA",
+      "INFORMATION_SCHEMA.TABLES" in sql07
+      and "INFORMATION_SCHEMA.TASKS" in sql07)
+check("07: maps dependencies from OBJECT_DEPENDENCIES",
+      "OBJECT_DEPENDENCIES" in sql07
+      and "VW_OBJECT_DEPENDENCIES" in sql07)
+check("07: downstream and upstream queries present",
+      "referenced_object_name = 'FACT_SALES'" in sql07
+      and "referencing_object_name = 'FACT_SALES'" in sql07)
+check("07: full downstream tree via recursive CTE",
+      "WITH RECURSIVE downstream_tree" in sql07
+      and "depth + 1" in sql07)
+check("07: procedure body inspection via GET_DDL",
+      "GET_DDL('PROCEDURE'" in sql07)
+check("07: metadata reference doc exists and covers both sources",
+      (ROOT / "docs/METADATA_REFERENCE.md").exists()
+      and "INFORMATION_SCHEMA" in (ROOT / "docs/METADATA_REFERENCE.md").read_text()
+      and "OBJECT_DEPENDENCIES" in (ROOT / "docs/METADATA_REFERENCE.md").read_text()
+      and "Worked example" in (ROOT / "docs/METADATA_REFERENCE.md").read_text())
+check("07: creates OBJECT_IMPACT_LOG", "OBJECT_IMPACT_LOG" in sql07)
+check("08: impact-analysis procedure present",
+      "SP_LOG_IMPACT_ANALYSIS" in sql08)
+check("08: dependent-task control procedure present",
+      "SP_SET_DEPENDENT_TASKS_STATE" in sql08)
+check("08: only SUSPEND and RESUME accepted",
+      "NOT IN ('SUSPEND', 'RESUME')" in sql08)
+check("08: actions are logged",
+      sql08.count("INSERT INTO DW.OBJECT_IMPACT_LOG") >= 3,
+      f"{sql08.count('INSERT INTO DW.OBJECT_IMPACT_LOG')} log inserts")
+for name, text in (("sql/07", sql07), ("sql/08", sql08)):
+    balanced(text, name)
+
+# --- 2. Environment-aware deployment (deploy/) ------------------------
+envs = {"dev": "RETAIL_DW_DEV", "test": "RETAIL_DW_TEST",
+        "uat": "RETAIL_DW_UAT", "prod": "RETAIL_DW_PROD"}
+for env, db in envs.items():
+    cfg = read(f"deploy/config/{env}.sql")
+    check(f"deploy config {env}: targets {db}",
+          f"SET TARGET_DATABASE = '{db}';" in cfg)
+    check(f"deploy config {env}: warehouse is a placeholder to edit",
+          "SET TARGET_WAREHOUSE = 'WAREHOUSE_NAME';" in cfg)
+    check(f"deploy config {env}: expected results recorded",
+          "SET EXPECTED_FACT_ROWS = 20;" in cfg
+          and "SET EXPECTED_TOTAL_REVENUE = 8052.50;" in cfg)
+check("deploy configs: four distinct databases",
+      len(set(envs.values())) == 4)
+check("deploy configs: only PROD enables tasks after verification",
+      "SET TASKS_ENABLED = 'TRUE';" in read("deploy/config/prod.sql")
+      and all("SET TASKS_ENABLED = 'FALSE';" in read(f"deploy/config/{e}.sql")
+              for e in ("dev", "test", "uat")))
+preflight = read("deploy/01_preflight.sql")
+check("preflight: rejects placeholder warehouse",
+      "TARGET_WAREHOUSE = 'WAREHOUSE_NAME'" in preflight)
+check("preflight: creates target database from variable",
+      "CREATE DATABASE IF NOT EXISTS IDENTIFIER($TARGET_DATABASE);" in preflight)
+verify = read("deploy/02_post_deploy_verify.sql")
+check("post-deploy verify: logs to DEPLOY_LOG",
+      "DW.DEPLOY_LOG" in verify)
+check("post-deploy verify: checks object counts",
+      "warehouse_procedures" in verify and "warehouse_tasks" in verify)
+check("post-deploy verify: checks revenue 8052.50",
+      "$EXPECTED_TOTAL_REVENUE" in verify)
+check("post-deploy verify: checks all 9 DQ checks",
+      "dq_checks_total_failing_rows" in verify)
+check("post-deploy verify: checks Tasks are suspended",
+      "tasks_suspended" in verify)
+runner = read("deploy/run_deploy.sh")
+check("deploy runner: runs config, preflight, sql/01-10, verify in order",
+      all(s in runner for s in (
+          "deploy/config/$ENV.sql", "deploy/01_preflight.sql",
+          "07_metadata_impact_analysis", "09_parallel_procedures",
+          "10_parallel_tasks", "deploy/02_post_deploy_verify.sql")))
+check("deploy runner: stops on first failure",
+      "set -euo pipefail" in runner)
+for name, text in (("deploy/01_preflight.sql", preflight),
+                   ("deploy/02_post_deploy_verify.sql", verify)):
+    balanced(text, name)
+
+# --- 3. Parallel execution (sql/09, sql/10) ---------------------------
+sql09 = read("sql/09_parallel_procedures.sql")
+for proc in ("SP_LOAD_DIM_CUSTOMER", "SP_LOAD_DIM_PRODUCT",
+             "SP_LOAD_DIM_STORE", "SP_LOAD_FACT_SALES",
+             "SP_BUILD_KPI_MONTHLY", "SP_BUILD_KPI_CATEGORY",
+             "SP_MERGE_FINAL_DATA", "SP_RUN_DQ_CHECKS"):
+    check(f"09: procedure {proc} present",
+          f"PROCEDURE DW.{proc}(" in sql09)
+check("09: merge reconciles FACT vs MONTHLY vs CATEGORY revenue",
+      "fact_revenue" in sql09 and "monthly_revenue" in sql09
+      and "category_revenue" in sql09
+      and "FINAL_SALES_REPORT was NOT replaced" in sql09)
+check("09: merge builds FINAL_SALES_REPORT",
+      "CREATE OR REPLACE TABLE DW.FINAL_SALES_REPORT" in sql09)
+check("09: procedures log to LOAD_LOG",
+      sql09.count("INSERT INTO DW.LOAD_LOG") >= 8,
+      f"{sql09.count('INSERT INTO DW.LOAD_LOG')} log inserts")
+check("09: DQ procedure covers all 9 checks",
+      all(c in sql09 for c in ("null_keys_in_fact", "duplicate_fact_keys",
+                               "non_positive_quantity_or_price",
+                               "discount_out_of_range", "fact_without_date",
+                               "staging_unknown_customer",
+                               "staging_unknown_product",
+                               "staging_unknown_store",
+                               "revenue_mismatch")))
+sql10 = read("sql/10_parallel_tasks.sql")
+check("10: root Task has the schedule, children do not",
+      "TASK_PAR_ROOT" in sql10
+      and sql10.count("SCHEDULE = 'USING CRON") == 1)
+# Count only real AFTER clauses (lines starting with AFTER), not
+# the ASCII DAG diagram in the header comment, which also mentions
+# the same Task names.
+after_clauses = re.findall(r"^ +AFTER .+$", sql10, flags=re.MULTILINE)
+check("10: three dimension Tasks run in parallel after root",
+      sum(1 for c in after_clauses if c.strip() == "AFTER TASK_PAR_ROOT") == 3,
+      f"{len(after_clauses)} AFTER clauses in total")
+check("10: fact Task waits for all three dimension Tasks",
+      "AFTER TASK_DIM_CUSTOMER, TASK_DIM_PRODUCT, TASK_DIM_STORE" in sql10)
+check("10: KPI Tasks run in parallel after the fact Task",
+      sum(1 for c in after_clauses if c.strip() == "AFTER TASK_FACT_SALES") == 2)
+check("10: merge Task waits for both KPI Tasks",
+      "AFTER TASK_KPI_MONTHLY, TASK_KPI_CATEGORY" in sql10)
+check("10: DQ Task runs after the merge",
+      "AFTER TASK_MERGE_FINAL" in sql10)
+check("10: all Tasks created suspended",
+      "CREATE OR REPLACE TASK" in sql10
+      and "RESUME" not in sql10.split("-- Resume order")[0].replace(
+          "SUSPEND_TASK_AFTER_NUM_FAILURES", ""),
+      "no live RESUME before the commented resume order")
+check("10: Tasks call the procedures from sql/09",
+      all(f"CALL DW.{p}();" in sql10 for p in (
+          "SP_LOAD_DIM_CUSTOMER", "SP_LOAD_DIM_PRODUCT",
+          "SP_LOAD_DIM_STORE", "SP_LOAD_FACT_SALES",
+          "SP_BUILD_KPI_MONTHLY", "SP_BUILD_KPI_CATEGORY",
+          "SP_MERGE_FINAL_DATA", "SP_RUN_DQ_CHECKS")))
+for name, text in (("sql/09", sql09), ("sql/10", sql10)):
+    balanced(text, name)
+
+# --- Summary ------------------------------------------------------------
+failed = [c for c in CHECKS if not c[1]]
+print()
+if failed:
+    print(f"RESULT: FAIL — {len(failed)} of {len(CHECKS)} checks failed")
+    sys.exit(1)
+print(f"RESULT: PASS — all {len(CHECKS)} checks passed")
