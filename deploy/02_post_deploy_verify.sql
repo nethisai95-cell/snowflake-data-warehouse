@@ -46,19 +46,21 @@ CREATE TABLE IF NOT EXISTS DW.DEPLOY_LOG (
 --    the expected count in the comment. Missing objects are logged
 --    as FAIL rows in DW.DEPLOY_LOG by the checks below.
 -- ---------------------------------------------------------------------
--- Expected: 4 staging tables in STG.
+-- Expected: 5 staging tables in STG (the 4 from sql/01 plus
+-- STG_SALES_JSON from sql/12).
 SELECT 'staging_tables' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.TABLES
 WHERE table_schema = 'STG' AND table_type = 'BASE TABLE';
 
 -- Expected: 5 warehouse tables (DIM_DATE, DIM_CUSTOMER, DIM_PRODUCT,
--- DIM_STORE, FACT_SALES) plus DW.LOAD_LOG, DW.OBJECT_IMPACT_LOG and
--- DW.DEPLOY_LOG — 8 tables in DW, plus views/procedures below.
+-- DIM_STORE, FACT_SALES) plus DW.LOAD_LOG, DW.OBJECT_IMPACT_LOG,
+-- DW.DEPLOY_LOG and DW.LOAD_WATERMARK — 9 tables in DW, plus
+-- views/procedures below.
 SELECT 'warehouse_tables' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.TABLES
 WHERE table_schema = 'DW' AND table_type = 'BASE TABLE';
 
--- Expected: 1 view in DW (VW_OBJECT_DEPENDENCIES).
+-- Expected: 2 views in DW (VW_OBJECT_DEPENDENCIES, VW_FLAT_SALES_DETAIL).
 SELECT 'warehouse_views' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.VIEWS
 WHERE table_schema = 'DW';
@@ -67,35 +69,38 @@ WHERE table_schema = 'DW';
 -- SP_SET_DEPENDENT_TASKS_STATE, SP_LOAD_DIM_CUSTOMER,
 -- SP_LOAD_DIM_PRODUCT, SP_LOAD_DIM_STORE, SP_LOAD_FACT_SALES,
 -- SP_BUILD_KPI_MONTHLY, SP_BUILD_KPI_CATEGORY, SP_MERGE_FINAL_DATA,
--- SP_RUN_DQ_CHECKS — 10 procedures.
+-- SP_RUN_DQ_CHECKS, SP_INCREMENTAL_LOAD_DIMS,
+-- SP_INCREMENTAL_LOAD_FACT, SP_INCREMENTAL_LOAD_ALL,
+-- SP_FLATTEN_JSON_TO_STAGING — 14 procedures.
 SELECT 'warehouse_procedures' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.PROCEDURES
 WHERE procedure_schema = 'DW';
 
--- Expected Tasks in DW: TASK_LOAD_SALES, TASK_DQ_SALES (sql/04) and
+-- Expected Tasks in DW: TASK_LOAD_SALES, TASK_DQ_SALES (sql/04),
 -- TASK_PAR_ROOT, TASK_DIM_CUSTOMER, TASK_DIM_PRODUCT, TASK_DIM_STORE,
 -- TASK_FACT_SALES, TASK_KPI_MONTHLY, TASK_KPI_CATEGORY,
--- TASK_MERGE_FINAL, TASK_DQ_PARALLEL (sql/10) — 11 Tasks.
+-- TASK_MERGE_FINAL, TASK_DQ_PARALLEL (sql/10), and
+-- TASK_INCREMENTAL_LOAD (sql/11) — 12 Tasks.
 SELECT 'warehouse_tasks' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.TASKS
 WHERE schema_name = 'DW';
 
 -- Log the object-validation results.
 INSERT INTO DW.DEPLOY_LOG (deploy_env, check_name, status, expected_value, actual_value, detail)
-SELECT $DEPLOY_ENV, 'staging_tables', CASE WHEN COUNT(*) = 4 THEN 'PASS' ELSE 'FAIL' END,
-       '4', TO_VARCHAR(COUNT(*)), 'STG tables present after deploy.'
+SELECT $DEPLOY_ENV, 'staging_tables', CASE WHEN COUNT(*) = 5 THEN 'PASS' ELSE 'FAIL' END,
+       '5', TO_VARCHAR(COUNT(*)), 'STG tables present after deploy.'
 FROM INFORMATION_SCHEMA.TABLES
 WHERE table_schema = 'STG' AND table_type = 'BASE TABLE';
 
 INSERT INTO DW.DEPLOY_LOG (deploy_env, check_name, status, expected_value, actual_value, detail)
-SELECT $DEPLOY_ENV, 'warehouse_procedures', CASE WHEN COUNT(*) = 10 THEN 'PASS' ELSE 'FAIL' END,
-       '10', TO_VARCHAR(COUNT(*)), 'DW procedures present after deploy.'
+SELECT $DEPLOY_ENV, 'warehouse_procedures', CASE WHEN COUNT(*) = 14 THEN 'PASS' ELSE 'FAIL' END,
+       '14', TO_VARCHAR(COUNT(*)), 'DW procedures present after deploy.'
 FROM INFORMATION_SCHEMA.PROCEDURES
 WHERE procedure_schema = 'DW';
 
 INSERT INTO DW.DEPLOY_LOG (deploy_env, check_name, status, expected_value, actual_value, detail)
-SELECT $DEPLOY_ENV, 'warehouse_tasks', CASE WHEN COUNT(*) = 11 THEN 'PASS' ELSE 'FAIL' END,
-       '11', TO_VARCHAR(COUNT(*)), 'DW Tasks present after deploy.'
+SELECT $DEPLOY_ENV, 'warehouse_tasks', CASE WHEN COUNT(*) = 12 THEN 'PASS' ELSE 'FAIL' END,
+       '12', TO_VARCHAR(COUNT(*)), 'DW Tasks present after deploy.'
 FROM INFORMATION_SCHEMA.TASKS
 WHERE schema_name = 'DW';
 
