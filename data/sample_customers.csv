@@ -1,0 +1,9 @@
+customer_code,customer_name,region,segment
+C001,Alpha Retail Group,South,Enterprise
+C002,Beta Home Goods,South,Mid-Market
+C003,Gamma Office Supply,West,Mid-Market
+C004,Delta Sports Co,Midwest,Small Business
+C005,Epsilon Foods,Northeast,Enterprise
+C006,Zeta Electronics,West,Enterprise
+C007,Eta Clothing,South,Small Business
+C008,Theta Garden Centre,Midwest,Mid-Market
