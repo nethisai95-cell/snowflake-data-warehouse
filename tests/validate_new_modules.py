@@ -223,6 +223,78 @@ check("12: incremental/flattening doc exists",
 for name, text in (("sql/11", sql11), ("sql/12", sql12)):
     balanced(text, name)
 
+# --- 5. Incremental auto-recovery (sql/13) ---------------------------
+sql13 = read("sql/13_incremental_auto_recovery.sql")
+check("13: recovery procedure present",
+      "PROCEDURE DW.SP_AUTO_RECOVER_INCREMENTAL_LOAD(" in sql13)
+check("13: reads last incremental status from LOAD_LOG and watermark",
+      "step_name = 'SP_INCREMENTAL_LOAD_ALL'" in sql13
+      and "DW.LOAD_WATERMARK" in sql13)
+check("13: no-action path when last run was clean",
+      "NO_ACTION" in sql13
+      and "nothing to recover" in sql13)
+check("13: suspends the incremental Task during recovery",
+      "ALTER TASK DW.TASK_INCREMENTAL_LOAD SUSPEND" in sql13)
+check("13: checks streams with SYSTEM$STREAM_HAS_DATA",
+      all(f"SYSTEM$STREAM_HAS_DATA('STG.{s}')" in sql13 for s in (
+          "STG_SALES_STREAM", "STG_CUSTOMER_STREAM",
+          "STG_PRODUCT_STREAM", "STG_STORE_STREAM")))
+check("13: retries via SP_INCREMENTAL_LOAD_ALL, exactly once",
+      sql13.count("CALL DW.SP_INCREMENTAL_LOAD_ALL() INTO :retry_result;") == 1)
+check("13: re-checks DQ and confirms watermark advanced before resuming",
+      "CALL DW.SP_RUN_DQ_CHECKS()" in sql13
+      and "wm_loaded_at <= :last_good_loaded_at" in sql13)
+check("13: never advances the watermark itself",
+      "MERGE INTO DW.LOAD_WATERMARK" not in sql13
+      and "UPDATE DW.LOAD_WATERMARK" not in sql13)
+check("13: never truncates a staged table",
+      "TRUNCATE" in sql13
+      and "never TRUNCATE" in sql13
+      and not re.search(r"^\s*TRUNCATE\s", sql13, flags=re.MULTILINE))
+check("13: never replaces the final table",
+      "CALL DW.SP_MERGE_FINAL_DATA" not in sql13
+      and "It never replaces DW.FINAL_SALES_REPORT" in sql13
+      and "Recovery never" in sql13
+      and "calls SP_MERGE_FINAL_DATA" in sql13)
+check("13: failure path keeps all Tasks suspended and logs FAIL",
+      sql13.count("All Tasks stay suspended") >= 3
+      and "Manual fallback required" in sql13)
+check("13: auto-resume finds suspended Tasks via INFORMATION_SCHEMA",
+      "FROM INFORMATION_SCHEMA.TASKS" in sql13
+      and "STATE = 'suspended'" in sql13
+      and "SCHEMA_NAME = 'DW'" in sql13)
+check("13: auto-resume is children-first, roots last",
+      sql13.index("'TASK_DQ_PARALLEL'") < sql13.index("'TASK_MERGE_FINAL'")
+      < sql13.index("'TASK_FACT_SALES'")
+      < sql13.index("'TASK_DIM_CUSTOMER'")
+      < sql13.index("'TASK_PAR_ROOT'")
+      < sql13.index("'TASK_INCREMENTAL_LOAD'"))
+check("13: auto-resume covers the parallel DAG, load Tasks, and incremental Task",
+      all(f"'{t}'" in sql13 for t in (
+          "TASK_DQ_PARALLEL", "TASK_MERGE_FINAL", "TASK_KPI_MONTHLY",
+          "TASK_KPI_CATEGORY", "TASK_FACT_SALES", "TASK_DIM_CUSTOMER",
+          "TASK_DIM_PRODUCT", "TASK_DIM_STORE", "TASK_PAR_ROOT",
+          "TASK_DQ_SALES", "TASK_LOAD_SALES", "TASK_INCREMENTAL_LOAD")))
+check("13: a single Task resume failure does not fail the recovery",
+      "TASK_RESUME_FAILED" in sql13)
+check("13: recovery log table present",
+      "INCREMENTAL_RECOVERY_LOG" in sql13)
+check("13: recovery Task has its own schedule, not AFTER the load Task",
+      "TASK_AUTO_RECOVER_INCREMENTAL_LOAD" in sql13
+      and "SCHEDULE = 'USING CRON 30 6 * * * America/Chicago'" in sql13
+      and "AFTER TASK_INCREMENTAL_LOAD" not in sql13)
+check("13: recovery Task created suspended",
+      "CREATE OR REPLACE TASK TASK_AUTO_RECOVER_INCREMENTAL_LOAD" in sql13
+      and "SUSPEND_TASK_AFTER_NUM_FAILURES = 3" in sql13)
+check("13: runbook documents auto-recovery and auto-resume",
+      "Auto-recovery" in (ROOT / "docs/RUNBOOK.md").read_text()
+      and "TASK_AUTO_RECOVER_INCREMENTAL_LOAD" in (ROOT / "docs/RUNBOOK.md").read_text()
+      and "resume" in (ROOT / "docs/RUNBOOK.md").read_text().lower())
+check("13: incremental doc documents auto-recovery",
+      "Auto-recovery" in (ROOT / "docs/INCREMENTAL_AND_FLATTENING.md").read_text()
+      and "SP_AUTO_RECOVER_INCREMENTAL_LOAD" in (ROOT / "docs/INCREMENTAL_AND_FLATTENING.md").read_text())
+balanced(sql13, "sql/13")
+
 # --- Summary ------------------------------------------------------------
 failed = [c for c in CHECKS if not c[1]]
 print()

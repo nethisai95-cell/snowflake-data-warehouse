@@ -1,6 +1,6 @@
 -- Deployment — 02 Post-deployment verification
 -- ==============================================
--- Run last in every deployment, after sql/01–10 have run in the
+-- Run last in every deployment, after sql/01–13 have run in the
 -- target database. It answers one question: did this release land
 -- correctly in this environment, and can it be trusted?
 --
@@ -54,8 +54,8 @@ WHERE table_schema = 'STG' AND table_type = 'BASE TABLE';
 
 -- Expected: 5 warehouse tables (DIM_DATE, DIM_CUSTOMER, DIM_PRODUCT,
 -- DIM_STORE, FACT_SALES) plus DW.LOAD_LOG, DW.OBJECT_IMPACT_LOG,
--- DW.DEPLOY_LOG and DW.LOAD_WATERMARK — 9 tables in DW, plus
--- views/procedures below.
+-- DW.DEPLOY_LOG, DW.LOAD_WATERMARK and DW.INCREMENTAL_RECOVERY_LOG
+-- — 10 tables in DW, plus views/procedures below.
 SELECT 'warehouse_tables' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.TABLES
 WHERE table_schema = 'DW' AND table_type = 'BASE TABLE';
@@ -71,7 +71,8 @@ WHERE table_schema = 'DW';
 -- SP_BUILD_KPI_MONTHLY, SP_BUILD_KPI_CATEGORY, SP_MERGE_FINAL_DATA,
 -- SP_RUN_DQ_CHECKS, SP_INCREMENTAL_LOAD_DIMS,
 -- SP_INCREMENTAL_LOAD_FACT, SP_INCREMENTAL_LOAD_ALL,
--- SP_FLATTEN_JSON_TO_STAGING — 14 procedures.
+-- SP_FLATTEN_JSON_TO_STAGING, SP_AUTO_RECOVER_INCREMENTAL_LOAD
+-- — 15 procedures.
 SELECT 'warehouse_procedures' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.PROCEDURES
 WHERE procedure_schema = 'DW';
@@ -80,7 +81,8 @@ WHERE procedure_schema = 'DW';
 -- TASK_PAR_ROOT, TASK_DIM_CUSTOMER, TASK_DIM_PRODUCT, TASK_DIM_STORE,
 -- TASK_FACT_SALES, TASK_KPI_MONTHLY, TASK_KPI_CATEGORY,
 -- TASK_MERGE_FINAL, TASK_DQ_PARALLEL (sql/10), and
--- TASK_INCREMENTAL_LOAD (sql/11) — 12 Tasks.
+-- TASK_INCREMENTAL_LOAD (sql/11) and
+-- TASK_AUTO_RECOVER_INCREMENTAL_LOAD (sql/13) — 13 Tasks.
 SELECT 'warehouse_tasks' AS check_name, COUNT(*) AS actual_count
 FROM INFORMATION_SCHEMA.TASKS
 WHERE schema_name = 'DW';
@@ -93,14 +95,14 @@ FROM INFORMATION_SCHEMA.TABLES
 WHERE table_schema = 'STG' AND table_type = 'BASE TABLE';
 
 INSERT INTO DW.DEPLOY_LOG (deploy_env, check_name, status, expected_value, actual_value, detail)
-SELECT $DEPLOY_ENV, 'warehouse_procedures', CASE WHEN COUNT(*) = 14 THEN 'PASS' ELSE 'FAIL' END,
-       '14', TO_VARCHAR(COUNT(*)), 'DW procedures present after deploy.'
+SELECT $DEPLOY_ENV, 'warehouse_procedures', CASE WHEN COUNT(*) = 15 THEN 'PASS' ELSE 'FAIL' END,
+       '15', TO_VARCHAR(COUNT(*)), 'DW procedures present after deploy.'
 FROM INFORMATION_SCHEMA.PROCEDURES
 WHERE procedure_schema = 'DW';
 
 INSERT INTO DW.DEPLOY_LOG (deploy_env, check_name, status, expected_value, actual_value, detail)
-SELECT $DEPLOY_ENV, 'warehouse_tasks', CASE WHEN COUNT(*) = 12 THEN 'PASS' ELSE 'FAIL' END,
-       '12', TO_VARCHAR(COUNT(*)), 'DW Tasks present after deploy.'
+SELECT $DEPLOY_ENV, 'warehouse_tasks', CASE WHEN COUNT(*) = 13 THEN 'PASS' ELSE 'FAIL' END,
+       '13', TO_VARCHAR(COUNT(*)), 'DW Tasks present after deploy.'
 FROM INFORMATION_SCHEMA.TASKS
 WHERE schema_name = 'DW';
 

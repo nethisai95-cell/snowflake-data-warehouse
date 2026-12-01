@@ -29,7 +29,7 @@ load against a database shared with real data.
 
 For a repeatable release, use the deployment package instead of
 editing scripts by hand: `./deploy/run_deploy.sh <env>` sources
-the config for that environment and runs pre-flight, all twelve
+the config for that environment and runs pre-flight, all thirteen
 scripts, and post-deployment verification in order. See
 [Deployment](#deployment) below and `deploy/README.md`.
 
@@ -75,6 +75,7 @@ result of each step before moving on.
 | 10 | `sql/10_parallel_tasks.sql` | Creates the parallel Task DAG (root, 3 dim branches, fact, 2 KPI branches, merge, DQ), all suspended |
 | 11 | `sql/11_incremental_refresh.sql` | Creates the 4 staging streams, `DW.LOAD_WATERMARK`, the 3 incremental procedures, and `TASK_INCREMENTAL_LOAD` (suspended) |
 | 12 | `sql/12_flattening.sql` | Creates `STG_SALES_JSON` with sample nested payloads, `SP_FLATTEN_JSON_TO_STAGING`, and `DW.VW_FLAT_SALES_DETAIL` |
+| 13 | `sql/13_incremental_auto_recovery.sql` | Creates `DW.INCREMENTAL_RECOVERY_LOG`, `SP_AUTO_RECOVER_INCREMENTAL_LOAD`, and `TASK_AUTO_RECOVER_INCREMENTAL_LOAD` (daily 06:30, suspended) — see Auto-recovery below |
 
 Loading from the CSV files instead of the SQL inserts: create a
 Snowflake stage and `COPY INTO STG_SALES` / `STG_CUSTOMER` /
@@ -119,6 +120,7 @@ Expected results after a clean load:
 | Wrong database or schema | Confirm the `USE DATABASE` line at the top of the script matches the environment you intended. If a load landed in the wrong database, drop the affected objects there and re-run in the right one. Do not copy rows between environments by hand. |
 | A Task failed | Query the history before touching anything: `SELECT * FROM TABLE(INFORMATION_SCHEMA.TASK_HISTORY()) ORDER BY SCHEDULED_TIME DESC LIMIT 20;` — this shows scheduled time, state, and error. Fix the underlying cause (usually a warehouse name, a permission, or a failed load step), then resume the Task. |
 | A Task keeps failing | It suspends itself after 3 failures (`SUSPEND_TASK_AFTER_NUM_FAILURES = 3`). Fix the cause, then resume it manually. Do not lower the failure limit or remove the suspension to force it through. |
+| An incremental load failed | Do not resume Tasks by hand. Run `CALL DW.SP_AUTO_RECOVER_INCREMENTAL_LOAD();` (or let `TASK_AUTO_RECOVER_INCREMENTAL_LOAD` run at 06:30) — see Auto-recovery below. If recovery returns FAIL, fix the source data first, then re-run the incremental load; resume Tasks only after the DQ checks are clean. If the stream offset is lost or staging was truncated, run a full refresh (`sql/03` or `sql/09`) instead, then re-create the streams with `sql/11`. |
 
 **Tasks are resumed only in DEV.** The Tasks in `sql/04_tasks.sql` are
 created suspended and are illustrative orchestration. In TEST and PROD
@@ -156,7 +158,7 @@ confirm a same-day change against `INFORMATION_SCHEMA` and
 
 Use `deploy/run_deploy.sh <env>` for a release
 (`dev`, `test`, `uat`, or `prod`). It sources the environment
-config, runs pre-flight, all twelve SQL scripts, and post-deployment
+config, runs pre-flight, all thirteen SQL scripts, and post-deployment
 verification, and stops on the first failure. After a deploy, read
 `DW.DEPLOY_LOG` — promote to the next environment only if every
 check shows PASS. Tasks are created suspended in every
@@ -211,6 +213,69 @@ this adds 3 sale lines worth $499.94, taking the fact total to
 $8,552.44. Full explanation, the decision table, and the
 flattening rules are in
 `docs/INCREMENTAL_AND_FLATTENING.md`.
+
+## Auto-recovery — incremental refresh failures
+
+`sql/13_incremental_auto_recovery.sql` recovers a failed
+incremental run and, on a clean recovery only, puts the whole
+schedule back to work.
+
+**When it runs.** `TASK_AUTO_RECOVER_INCREMENTAL_LOAD` runs
+daily at 06:30 America/Chicago, 30 minutes after the
+incremental load. It is created suspended; resume only in DEV
+after a manual recovery run has been checked. It has its own
+schedule, not an `AFTER` link to `TASK_INCREMENTAL_LOAD` —
+a child Task only runs when its predecessor succeeds, so a
+child of a failed load would never run, exactly when recovery
+is needed. Manual run: `CALL DW.SP_AUTO_RECOVER_INCREMENTAL_LOAD();`
+
+**What it does, step by step.**
+1. Reads the last incremental run from `DW.LOAD_LOG` and the
+   last good watermark from `DW.LOAD_WATERMARK`. If the last
+   run was clean, it logs `NO_ACTION` and does nothing.
+2. Suspends `TASK_INCREMENTAL_LOAD` so no second run starts
+   mid-recovery.
+3. Checks the four streams with `SYSTEM$STREAM_HAS_DATA`
+   and logs whether unprocessed changes are still waiting.
+4. Retries once through `SP_INCREMENTAL_LOAD_ALL` — the
+   dimension MERGEs and fact delete-then-insert are
+   idempotent, so already-applied changes do not duplicate.
+5. Re-runs the DQ checks and confirms the watermark actually
+   advanced past the last good one.
+6. Only on a clean recovery: **automatically resumes ALL
+   suspended Tasks in the project.** The procedure finds
+   them from `INFORMATION_SCHEMA.TASKS` (schema `DW`,
+   state `suspended`) and resumes them in dependency order,
+   children first and roots last: DQ, merge, KPIs, fact,
+   dimensions, parallel root, load/DQ Tasks, incremental
+   Task, recovery Task. Each resume is logged in
+   `DW.INCREMENTAL_RECOVERY_LOG`; a single Task that fails
+   to resume is logged and skipped, not treated as a
+   recovery failure.
+
+**What it will NOT do.**
+- Never TRUNCATE a staging table (that would destroy the
+  stream offset the retry depends on).
+- Never advance the watermark itself — the watermark is
+  advanced only inside `SP_INCREMENTAL_LOAD_ALL`, on a
+  clean run.
+- Never replace `DW.FINAL_SALES_REPORT` — recovery never
+  calls the merge procedure.
+- Never retry in a loop. One retry, then a decision.
+
+**If DQ still fails.** No Task is resumed. Every Task stays
+suspended, the failure is logged as `FAIL` in
+`DW.INCREMENTAL_RECOVERY_LOG`, and the manual fallback
+applies: fix the source data, re-run the incremental load,
+and resume Tasks only after the DQ checks are clean. If the
+stream offset is lost or staging was truncated, run a full
+refresh instead, then re-create the streams with `sql/11`.
+
+Check a recovery in `DW.INCREMENTAL_RECOVERY_LOG`:
+```sql
+SELECT step_name, status, detail, logged_at
+FROM DW.INCREMENTAL_RECOVERY_LOG ORDER BY logged_at DESC LIMIT 20;
+```
 
 ## Logging expectations
 

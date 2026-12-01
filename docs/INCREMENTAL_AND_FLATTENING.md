@@ -96,6 +96,65 @@ that processed no changes is still a clean run — it logs OK with
 the same row counts, which is how you tell "nothing changed"
 apart from "the run did not happen".
 
+
+## Auto-recovery — when an incremental run fails
+
+`sql/13_incremental_auto_recovery.sql` adds
+`SP_AUTO_RECOVER_INCREMENTAL_LOAD` and
+`TASK_AUTO_RECOVER_INCREMENTAL_LOAD` (daily 06:30
+America/Chicago, created suspended). It runs only when the last
+incremental run in `DW.LOAD_LOG` failed; if the last run was
+clean, it logs `NO_ACTION` and does nothing.
+
+Step by step, on a failed run:
+
+1. Read the last good watermark from `DW.LOAD_WATERMARK`.
+2. Suspend `TASK_INCREMENTAL_LOAD`, so the scheduled load
+   cannot start a second run mid-recovery.
+3. Check the four streams with `SYSTEM$STREAM_HAS_DATA` and
+   log whether unprocessed changes are still waiting.
+4. Retry once, through the normal `SP_INCREMENTAL_LOAD_ALL`
+   — the dimension MERGEs and the fact delete-then-insert are
+   idempotent, so already-applied changes do not duplicate.
+5. Re-run the DQ checks and confirm the watermark actually
+   advanced past the last good one.
+6. **Only on a clean recovery: automatically resume ALL
+   suspended Tasks in the project.** The procedure finds them
+   from `INFORMATION_SCHEMA.TASKS` (schema `DW`, state
+   `suspended`) and resumes them in dependency order,
+   children first and roots last (DQ, merge, KPIs, fact,
+   dimensions, parallel root, load/DQ Tasks, incremental
+   Task, recovery Task). A Task that is not suspended is
+   never touched, and a single Task that fails to resume is
+   logged and skipped instead of failing the recovery.
+7. **If DQ still fails, no Task is resumed.** Every Task stays
+   suspended, the failure is logged as `FAIL` in
+   `DW.INCREMENTAL_RECOVERY_LOG`, and the manual fallback
+   below applies.
+
+What auto-recovery will **not** do:
+
+- Never TRUNCATE a staging table — that would destroy the
+  stream offset the retry depends on.
+- Never advance the watermark itself. The watermark is
+  advanced only inside `SP_INCREMENTAL_LOAD_ALL`, on a clean
+  run; `sql/13` contains no write to `DW.LOAD_WATERMARK`.
+- Never replace `DW.FINAL_SALES_REPORT` — recovery never
+  calls the merge procedure.
+- Never retry in a loop. One retry, then a decision: clean
+  (resume everything) or still failing (stay suspended).
+
+The recovery Task has its own schedule, not an `AFTER` link
+to the incremental Task: a child Task only runs when its
+predecessor succeeds, so a child of a failed load would never
+run — exactly when recovery is needed.
+
+Manual fallback, if recovery returns `FAIL`: fix the source
+data, re-run the incremental load, and resume Tasks only after
+the DQ checks are clean. If the stream offset is lost or
+staging was truncated, run a full refresh (`sql/03` or
+`sql/09`) instead, then re-create the streams with `sql/11`.
+
 ## Flattening
 
 ### The idea

@@ -120,11 +120,13 @@ USE DATABASE RETAIL_DW_DEV;
 --                               -- unless you are in a development warehouse
 --   sql/11_incremental_refresh.sql  -- streams + watermark; Task suspended
 --   sql/12_flattening.sql           -- FLATTEN JSON in, flat view out
+--   sql/13_incremental_auto_recovery.sql  -- auto-recovery + auto-resume;
+--                                          Task suspended
 ```
 
 For a repeatable release instead of a manual run, use the
 deployment package (`deploy/`): `./deploy/run_deploy.sh dev`
-runs the config, pre-flight checks, all twelve scripts, and
+runs the config, pre-flight checks, all thirteen scripts, and
 post-deployment verification in order. See
 [Deployment](#environment-aware-deployment) below.
 
@@ -238,6 +240,26 @@ fails. Full rules, including the "do not TRUNCATE a streamed
 table" rule, are in
 [`docs/INCREMENTAL_AND_FLATTENING.md`](docs/INCREMENTAL_AND_FLATTENING.md).
 
+## Incremental auto-recovery
+
+`sql/13_incremental_auto_recovery.sql` recovers a failed
+incremental run: it suspends `TASK_INCREMENTAL_LOAD`, checks
+the streams with `SYSTEM$STREAM_HAS_DATA`, retries once
+through `SP_INCREMENTAL_LOAD_ALL`, re-runs the DQ checks,
+and confirms the watermark advanced. **Only on a clean
+recovery does it automatically resume ALL suspended Tasks in
+the project** — found from `INFORMATION_SCHEMA.TASKS`
+(schema `DW`, state `suspended`) and resumed in dependency
+order, children first and roots last. If DQ still fails, no
+Task is resumed and every Task stays suspended. It never
+TRUNCATEs a staged table, never advances the watermark
+itself, and never replaces `DW.FINAL_SALES_REPORT`.
+`TASK_AUTO_RECOVER_INCREMENTAL_LOAD` runs daily at 06:30 on
+its own schedule (not `AFTER` the load Task, which would
+never run after a failure), created suspended. Full rules
+are in [`docs/RUNBOOK.md`](docs/RUNBOOK.md) and
+[`docs/INCREMENTAL_AND_FLATTENING.md`](docs/INCREMENTAL_AND_FLATTENING.md).
+
 ## Flattening data
 
 `sql/12_flattening.sql` flattens in both directions. In:
@@ -328,6 +350,7 @@ IDs before inserting — so a fixed load can simply be re-run.
 │   ├── 10_parallel_tasks.sql
 │   ├── 11_incremental_refresh.sql
 │   └── 12_flattening.sql
+│   └── 13_incremental_auto_recovery.sql
 └── tests/
     ├── validate_sample_data.py   # stdlib-only; python3 tests/validate_sample_data.py
     └── validate_new_modules.py   # metadata, deploy, and parallel checks

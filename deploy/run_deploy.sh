@@ -10,7 +10,7 @@
 #      TASK_SCHEDULE, TASKS_ENABLED, and the expected results.
 #   2. Runs pre-flight checks (deploy/01_preflight.sql) — fails fast
 #      if the config is unedited or the warehouse/role is wrong.
-#   3. Runs the warehouse scripts in order (sql/01–10), so the
+#   3. Runs the warehouse scripts in order (sql/01–13), so the
 #      release promotes the same way in every environment.
 #   4. Runs post-deployment verification
 #      (deploy/02_post_deploy_verify.sql) and logs the result to
@@ -61,7 +61,8 @@ for step in 01_create_staging 02_create_dimensions_facts 03_load_sample_data \
             05_data_quality_checks 06_kpi_queries 04_tasks \
             07_metadata_impact_analysis 08_metadata_controlled_actions \
             09_parallel_procedures 10_parallel_tasks \
-            11_incremental_refresh 12_flattening; do
+            11_incremental_refresh 12_flattening \
+            13_incremental_auto_recovery; do
     run_sql "$REPO_ROOT/sql/$step.sql"
 done
 run_sql "$REPO_ROOT/deploy/02_post_deploy_verify.sql"
